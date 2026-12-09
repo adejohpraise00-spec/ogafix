@@ -1,0 +1,31 @@
+OGAFIX — DEPLOY STEPS (phone only)
+==================================
+
+A. GitHub (browser, desktop mode):
+   1. Chrome -> github.com -> sign in
+   2. Chrome menu (three dots) -> tick "Desktop site"
+   3. Tap the + (top right) -> New repository
+   4. Name: ogafix  |  Public  |  Create repository
+
+B. Upload these files:
+   1. On the new repo page tap "uploading an existing file"
+   2. Tap "choose your files" -> select ALL files in this folder
+      (long-press the first file, then tap the rest / Select all)
+   3. Wait for upload -> tap "Commit changes"
+
+C. Render (the kitchen that runs the app 24/7):
+   1. Chrome -> render.com -> Sign in WITH GitHub
+   2. New + -> Web Service -> connect your "ogafix" repo
+   3. Settings:
+        Runtime: Node
+        Build command: (leave empty)
+        Start command: node server.js
+        Instance type: Free
+   4. Create Web Service -> wait ~2 minutes
+   5. YOUR LINK appears at the top (e.g. ogafix-xxxx.onrender.com)
+
+Share that link with anybody — it opens on any phone.
+
+NOTE: the free instance sleeps after 15 min quiet; first visit
+takes ~50 seconds to wake. Your Firebase step (next) removes
+that and makes the database permanent.
