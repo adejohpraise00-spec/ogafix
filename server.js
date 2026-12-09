@@ -20,7 +20,7 @@ const DBF  = path.join(__dirname, 'data.json');
 const PORT = Number(process.env.PORT || 3000);
 
 /* ---- seed data shared with the docs/demo (src/data.js) ---- */
-const seedSrc = fs.readFileSync(path.join(ROOT, 'src', 'data.js'), 'utf8');
+const seedSrc = fs.readFileSync(path.join(__dirname, 'data.js'), 'utf8'); // flat layout
 const { CATS, AREAS, ARTISANS, APPS } = new Function(
   seedSrc + '\n;return { CATS, AREAS, ARTISANS, APPS };'
 )();
