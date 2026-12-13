@@ -11,6 +11,8 @@
    ============================================================ */
 'use strict';
 const http = require('http');
+const https = require('https');
+const crypto = require('crypto');
 const fs   = require('fs');
 const path = require('path');
 
@@ -53,14 +55,131 @@ function seedState(){
   };
 }
 
-let S;
-try { S = JSON.parse(fs.readFileSync(DBF, 'utf8')); }
-catch (e) { S = seedState(); persist(); }
+/* ---- Firebase Firestore (permanent storage) ----
+   Zero-dependency client: signs a service-account JWT with Node's built-in
+   crypto and talks to the Firestore REST API. Activated by 3 env vars:
+   FIREBASE_PROJECT_ID, FIREBASE_CLIENT_EMAIL, FIREBASE_PRIVATE_KEY.
+   Without them the server falls back to the local data.json file.        */
+const FB = {
+  projectId:   (process.env.FIREBASE_PROJECT_ID   || '').trim(),
+  clientEmail: (process.env.FIREBASE_CLIENT_EMAIL || '').trim(),
+  privateKey:  (process.env.FIREBASE_PRIVATE_KEY  || '')
+    .replace(/\\n/g, '\n').replace(/\r/g, '')
+};
+if (FB.privateKey && !FB.privateKey.endsWith('\n')) FB.privateKey += '\n';
+const FB_ON = !!(FB.projectId && FB.clientEmail && FB.privateKey.includes('BEGIN PRIVATE KEY'));
 
+let S = null;
+let fbTok = null;
+let saveChain = Promise.resolve();
+
+function httpsReq(method, url, body, headers){
+  return new Promise((resolve, reject) => {
+    const u = new URL(url);
+    const data = body == null ? null : (typeof body === 'string' ? body : JSON.stringify(body));
+    const req = https.request({
+      hostname: u.hostname, path: u.pathname + u.search, method,
+      headers: Object.assign({ 'Content-Type': 'application/json' }, headers || {},
+        data ? { 'Content-Length': Buffer.byteLength(data) } : {})
+    }, res => {
+      let d = '';
+      res.on('data', c => d += c);
+      res.on('end', () => {
+        let out = null; try { out = d ? JSON.parse(d) : null; } catch (e) {}
+        if (res.statusCode >= 200 && res.statusCode < 300) return resolve(out);
+        const e = new Error('HTTP ' + res.statusCode + (out && out.error ? ' — ' + (out.error.message || JSON.stringify(out.error)).slice(0, 200) : (d || '').slice(0, 200)));
+        e.status = res.statusCode; reject(e);
+      });
+    });
+    req.on('error', reject);
+    if (data) req.write(data);
+    req.end();
+  });
+}
+
+function fbSignJWT(){
+  const now = Math.floor(Date.now() / 1000);
+  const head = Buffer.from(JSON.stringify({ alg: 'RS256', typ: 'JWT' })).toString('base64url');
+  const claims = Buffer.from(JSON.stringify({
+    iss: FB.clientEmail,
+    scope: 'https://www.googleapis.com/auth/datastore',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: now, exp: now + 3600
+  })).toString('base64url');
+  const input = head + '.' + claims;
+  const sig = crypto.createSign('RSA-SHA256').update(input).sign(FB.privateKey, 'base64url');
+  return input + '.' + sig;
+}
+
+async function fbToken(){
+  if (fbTok && Date.now() < fbTok.exp - 5 * 60000) return fbTok.t;
+  const res = await httpsReq('POST', 'https://oauth2.googleapis.com/token',
+    'grant_type=' + encodeURIComponent('urn:ietf:params:oauth:grant-type:jwt-bearer') +
+    '&assertion=' + encodeURIComponent(fbSignJWT()),
+    { 'Content-Type': 'application/x-www-form-urlencoded' });
+  if (!res || !res.access_token) throw new Error('Google token endpoint returned no access_token');
+  fbTok = { t: res.access_token, exp: Date.now() + (res.expires_in || 3600) * 1000 };
+  return fbTok.t;
+}
+
+const fbDocURL = () => 'https://firestore.googleapis.com/v1/projects/' + FB.projectId + '/databases/(default)/documents/ogafix/state';
+
+async function fbLoadState(){
+  try {
+    const doc = await httpsReq('GET', fbDocURL(), null, { Authorization: 'Bearer ' + await fbToken() });
+    const v = doc && doc.fields && doc.fields.json && doc.fields.json.stringValue;
+    return v ? JSON.parse(v) : null;
+  } catch (e) {
+    if (e.status === 404) return null;      // first run — no document yet
+    throw e;
+  }
+}
+
+async function fbSaveState(obj){
+  const token = await fbToken();
+  await httpsReq('PATCH', fbDocURL(),
+    { fields: { json: { stringValue: JSON.stringify(obj) } } },
+    { Authorization: 'Bearer ' + token });
+}
+
+/* persist(): local mirror (always, best-effort) + Firestore (queue-serialized) */
 function persist(){
-  const tmp = DBF + '.tmp';
-  fs.writeFileSync(tmp, JSON.stringify(S));
-  fs.renameSync(tmp, DBF);   // atomic-ish: never leave a half-written DB
+  const snapshot = S;
+  if (!snapshot) return;
+  try {
+    const tmp = DBF + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(snapshot));
+    fs.renameSync(tmp, DBF);
+  } catch (e) { /* ephemeral FS — non-fatal */ }
+  if (!FB_ON) return;
+  if (JSON.stringify(snapshot).length > 900000){
+    console.error('Firebase save skipped: state exceeds 900KB document limit');
+    return;
+  }
+  saveChain = saveChain.then(() => fbSaveState(snapshot))
+    .catch(e => console.error('Firebase save failed (data still served locally):', e.message));
+}
+
+async function initDB(){
+  if (FB_ON){
+    try {
+      const remote = await fbLoadState();
+      if (remote && Array.isArray(remote.bookings)){
+        S = remote;
+        console.log('Firebase: state loaded from Firestore — ' + S.bookings.length + ' bookings');
+      } else {
+        S = seedState();
+        await fbSaveState(S);
+        console.log('Firebase: fresh state seeded into Firestore');
+      }
+      persist();
+      return;
+    } catch (e) {
+      console.error('Firebase unavailable this run — using local file. Reason: ' + e.message);
+    }
+  }
+  try { S = JSON.parse(fs.readFileSync(DBF, 'utf8')); }
+  catch (e) { S = seedState(); persist(); }
 }
 
 /* ---- escrow state machine (server is the only judge) ---- */
@@ -137,6 +256,7 @@ const ACTIONS = {
    - artisan acceptance: a real authenticated action
    - payment: Paystack charge.success webhook                      */
 function sweep(){
+  if (!S) return;
   const now = Date.now();
   let dirty = false;
   for (const b of S.bookings){
@@ -268,7 +388,10 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(PORT, '0.0.0.0', () => {
-  console.log('OgaFix server running on http://0.0.0.0:' + PORT);
-  console.log('DB: ' + DBF + ' · bookings in DB: ' + S.bookings.length);
+initDB().then(() => {
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log('OgaFix server running on http://0.0.0.0:' + PORT);
+    console.log('Storage mode: ' + (FB_ON ? 'FIREBASE FIRESTORE (permanent — survives restarts)' : 'local file (resets on restart)'));
+    console.log('Bookings in DB: ' + S.bookings.length);
+  });
 });
